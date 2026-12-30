@@ -292,7 +292,7 @@ async function fetchViaCodexAppServer(cmd = 'codex', env?: Record<string, string
         jsonrpc: '2.0',
         id: 1,
         method: 'initialize',
-        params: { clientInfo: { name: 'agent-fuel', version: '0.9.3' } },
+        params: { clientInfo: { name: 'agent-fuel', version: '0.9.4' } },
       }) + '\n');
     } catch (writeErr) {
       finish({ kind: 'unavailable', reason: String(writeErr) });
