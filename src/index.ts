@@ -50,7 +50,8 @@ function buildSlotInfo(accounts: AccountConfig[]) {
       const geminiName = `${prefix} ╭ Gemini`;
       const otherName  = `${indent} ╰ Other`;
 
-      slotOrder.push(geminiId, otherId);
+      // Add Other when AGY reports it so single-pool accounts finish loading.
+      slotOrder.push(geminiId);
       const envPrefix = `AGENT_FUEL_WEIGHT_${acc.id.toUpperCase().replace(/-/g, '_')}`;
       const envGeminiWeight = process.env[`${envPrefix}_GEMINI`] ?? process.env[`${envPrefix}_FLASH`] ?? process.env.AGENT_FUEL_WEIGHT_AGY_GEMINI ?? process.env.AGENT_FUEL_WEIGHT_AGY_FLASH;
       const envOtherWeight = process.env[`${envPrefix}_OTHER`] ?? process.env.AGENT_FUEL_WEIGHT_AGY_OTHER;
@@ -205,7 +206,7 @@ function loadPackageVersion(): string {
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, '../package.json'), 'utf8'));
     return pkg.version;
   } catch {
-    return '0.9.3';
+    return '0.9.4';
   }
 }
 
@@ -279,7 +280,7 @@ async function main(): Promise<void> {
             : typeof configuredSub === 'number' && Number.isFinite(configuredSub) && configuredSub >= 0
               ? configuredSub
               : 5;
-          slotWeights.set(snap.tool, weight);
+          if (!slotWeights.has(snap.tool)) slotWeights.set(snap.tool, weight);
 
           const otherIdx = SLOT_ORDER.indexOf(`${matchingAccount.id}-other`);
           if (suffix === 'argon' && otherIdx !== -1) {

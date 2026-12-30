@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -42,6 +43,57 @@ import { isNewer, isValidSemver } from '../dist/update.js';
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, '');
 
 // ── AGY ────────────────────────────────────────────────────────────────────
+
+test('AGY weekly Gemini panel needs no Other or five-hour limit', () => {
+  const panel = `Models & Quota
+GEMINI MODELS
+  Models within this group: Gemini Helium, Gemini Hydrogen
+  Weekly Limit Remaining
+    [██████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 27.60%
+    Refreshes in 6d 4h 28m
+  (1–7 of 17 lines)`;
+  const rows = buildSnapshots(parseQuotaPanel(panel), false);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].displayName, 'AGY Gemini');
+  assert.equal(rows[0].remainingPercent, 28);
+  assert.equal(rows[0].resetAt, 'Refreshes in 6d 4h 28m');
+  assert.deepEqual(rows[0].breakdown, { fiveHour: null, weekly: 28 });
+});
+
+test('AGY weekly-only JSON fills the dashboard and survives a cache read', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fuel-agy-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const dir = path.join(home, '.config', 'agent-fuel');
+  fs.mkdirSync(dir, { recursive: true });
+  const command = path.join(home, 'agy');
+  const groups = [{ name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0.276 }] }];
+  const payload = JSON.stringify({ groups });
+  fs.writeFileSync(command, `#!/bin/sh\n[ "$*" = "usage --json" ] || exit 1\necho '${payload}'\n`, { mode: 0o700 });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
+    accounts: [{ id: 'agy', type: 'agy', displayName: 'AGY', command }], showTotal: true,
+  }));
+  fs.writeFileSync(path.join(dir, 'update-cache.json'), JSON.stringify({ lastChecked: Date.now() }));
+  const run = () => stripAnsi(execFileSync(process.execPath, ['dist/index.js'], {
+    env: { HOME: home, PATH: home }, encoding: 'utf8', timeout: 5000,
+  }));
+  const output = run();
+  assert.match(output, /AGY Gemini.*28% remaining.*wk: 28%/);
+  assert.match(output, /Total.*28% remaining/);
+  assert.doesNotMatch(output, /Other|unknown/);
+  fs.unlinkSync(command);
+  assert.match(run(), /AGY Gemini.*28% remaining.*cached/);
+
+  const legacyGroups = [...groups, { name: 'Other', buckets: [{ window: 'weekly', remaining_fraction: 1 }] }];
+  const legacy = JSON.stringify({ command: { data: { groups: legacyGroups } } });
+  fs.writeFileSync(command, `#!/bin/sh\n[ "$*" = "-p /usage --output-format json" ] || exit 1\necho '${legacy}'\n`, { mode: 0o700 });
+  for (const name of fs.readdirSync(dir).filter(name => name.startsWith('agy-quota-'))) {
+    fs.unlinkSync(path.join(dir, name));
+  }
+  const both = run();
+  assert.match(both, /Other.*100% remaining/);
+  assert.match(both, /Total.*40% remaining/);
+
+});
 
 test('AGY JSON parser handles 2-group layout with Argon merged into Gemini Models', () => {
   const now = Date.parse('2026-11-24T15:00:00Z');

@@ -59,6 +59,7 @@ interface AgyJsonGroup {
 
 interface AgyUsageJsonPayload {
   status?: string;
+  groups?: AgyJsonGroup[];
   command?: {
     name?: string;
     data?: {
@@ -91,9 +92,8 @@ export function isCoreGeminiEntry(e: ModelQuotaEntry): boolean {
   return true;
 }
 
-function hasGroups(entries: ModelQuotaEntry[]): boolean {
-  return entries.some(e => isCoreGeminiEntry(e)) &&
-    entries.some(e => isOtherEntry(e));
+function hasGeminiQuota(entries: ModelQuotaEntry[]): boolean {
+  return entries.some(isCoreGeminiEntry);
 }
 
 function isGroupHeader(line: string, nextLine: string): boolean {
@@ -148,7 +148,7 @@ export function parseAgyJsonOutput(rawStdout: string, nowMs = Date.now()): Model
   if (start === -1 || end <= start) return [];
 
   const payload = JSON.parse(rawStdout.slice(start, end + 1)) as AgyUsageJsonPayload;
-  const groups = payload?.command?.data?.groups;
+  const groups = payload?.command?.data?.groups ?? payload?.groups;
   if (!Array.isArray(groups)) return [];
 
   const entries: ModelQuotaEntry[] = [];
@@ -194,9 +194,8 @@ async function fetchAgyUsageJson(cmd = 'agy', env?: Record<string, string>): Pro
   const safeCmd = assertSafeCommand(cmd);
   const mergedEnv = resolveEnv(env);
   const cwd = getSafeWorkingDir();
-  const args = ['-p', '/usage', '--output-format', 'json'];
 
-  const runDirect = async () => {
+  const runDirect = async (args: string[]) => {
     const parts = safeCmd.split(/\s+/);
     const bin = expandTilde(parts[0]);
     const extraArgs = parts.slice(1);
@@ -208,7 +207,7 @@ async function fetchAgyUsageJson(cmd = 'agy', env?: Record<string, string>): Pro
     });
   };
 
-  const runViaShell = async () => {
+  const runViaShell = async (args: string[]) => {
     const userShell = process.env.SHELL || '/bin/sh';
     const shellCmd = buildInteractiveShellCommand(safeCmd, env, args);
     return execFileAsync(userShell, ['-i', '-c', shellCmd], {
@@ -219,23 +218,22 @@ async function fetchAgyUsageJson(cmd = 'agy', env?: Record<string, string>): Pro
     });
   };
 
-  try {
-    let stdout = '';
-    try {
-      ({ stdout } = await runDirect());
-    } catch (directErr) {
-      const errObj = directErr as { code?: string; message?: string; stdout?: string; stderr?: string };
-      // Retry via interactive shell only if the command wasn't directly found on PATH (e.g. shell alias)
-      if (errObj.code === 'ENOENT') {
-        ({ stdout } = await runViaShell());
-      } else {
-        throw directErr;
-      }
-    }
+  async function query(args: string[]): Promise<ModelQuotaEntry[]> {
+    const result = await runDirect(args).catch(error => {
+      if (error.code === 'ENOENT') return runViaShell(args);
+      throw error;
+    });
+    return parseAgyJsonOutput(result.stdout);
+  }
 
-    const entries = parseAgyJsonOutput(stdout);
+  try {
+    // Older CLIs only expose quota through the print-mode slash command.
+    const usage = await query(['usage', '--json']).catch(() => []);
+    const entries = hasGeminiQuota(usage)
+      ? usage
+      : await query(['-p', '/usage', '--output-format', 'json']);
     if (entries.length > 0) {
-      debug('agy:json', `parsed ${entries.length} quota buckets via -p /usage --output-format json`);
+      debug('agy:json', `parsed ${entries.length} quota buckets`);
       return { kind: 'ok', entries };
     }
     return { kind: 'unavailable', reason: 'Empty quota groups in AGY JSON output' };
@@ -284,7 +282,7 @@ async function runAgyUsage(cmd = 'agy', env?: Record<string, string>): Promise<s
       const other = entries.filter(e => isOtherEntry(e));
 
       // The footer note 'Within each group' is the very last element drawn in the panel
-      if (lastScreen.includes('Within each group') && gemini.length > 0 && other.length > 0) {
+      if (lastScreen.includes('Within each group') && gemini.length > 0) {
         return lastScreen;
       }
 
@@ -418,7 +416,7 @@ async function readCache(account?: AccountConfig): Promise<QuotaCache | null> {
   try {
     const cache = JSON.parse(await fs.readFile(cacheFile, 'utf-8')) as QuotaCache;
     if (!Number.isFinite(cache.fetchedAt) || !Array.isArray(cache.entries) ||
-        !hasGroups(cache.entries) || Date.now() - cache.fetchedAt > STALE_CACHE_MAX_MS) return null;
+        !hasGeminiQuota(cache.entries) || Date.now() - cache.fetchedAt > STALE_CACHE_MAX_MS) return null;
     return cache;
   } catch { return null; }
 }
@@ -525,8 +523,9 @@ export function buildSnapshots(
 
   const hasArgon = argonEntries.length > 0;
   const hasExtra = customGroups.size > 0;
-  const geminiName = `${prefix} ╭ Gemini`;
-  const argonName  = `${indent} │ Argon`;
+  const hasOther = otherEntries.length > 0;
+  const geminiName = hasArgon || hasOther || hasExtra ? `${prefix} ╭ Gemini` : `${prefix} Gemini`;
+  const argonName = hasOther || hasExtra ? `${indent} │ Argon` : `${indent} ╰ Argon`;
   const otherName  = hasExtra ? `${indent} │ Other` : `${indent} ╰ Other`;
 
   const snapshots: UsageSnapshot[] = [
@@ -535,7 +534,9 @@ export function buildSnapshots(
   if (hasArgon) {
     snapshots.push(worstCase(argonEntries, argonToolId, argonName, 'GEMINI 4 ARGON'));
   }
-  snapshots.push(worstCase(otherEntries, otherToolId, otherName, 'CLAUDE AND GPT MODELS'));
+  if (hasOther) {
+    snapshots.push(worstCase(otherEntries, otherToolId, otherName, 'CLAUDE AND GPT MODELS'));
+  }
 
   let extraIdx = 0;
   const totalExtra = customGroups.size;
@@ -592,7 +593,7 @@ export class AgyQuotaAdapter implements QuotaAdapter {
 
     // Primary engine: non-interactive structured JSON output (AGY 1.1.11+)
     const jsonResult = await fetchAgyUsageJson(cmd, env);
-    if (jsonResult.kind === 'ok' && hasGroups(jsonResult.entries)) {
+    if (jsonResult.kind === 'ok' && hasGeminiQuota(jsonResult.entries)) {
       await writeCache(jsonResult.entries, this.account);
       return buildSnapshots(jsonResult.entries, false, this.account);
     }
@@ -608,7 +609,7 @@ export class AgyQuotaAdapter implements QuotaAdapter {
       const raw = await runAgyUsage(cmd, env);
       const entries = parseQuotaPanel(raw);
 
-      if (hasGroups(entries)) {
+      if (hasGeminiQuota(entries)) {
         await writeCache(entries, this.account);
         return buildSnapshots(entries, false, this.account);
       }

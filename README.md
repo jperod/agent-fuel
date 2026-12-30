@@ -52,7 +52,7 @@ agent-fuel v0.9.3 • Last refreshed at: 16:03
 | Claude Code | `claude` | `claude auth status` + tmux `/usage` | — |
 | Codex CLI | `codex` | `codex app-server` JSON-RPC | tmux `/status`, 1h cache, `ccusage` |
 | Cursor Agent | `cursor` | Connect-RPC (`GetCurrentPeriodUsage` + `GetPlanInfo`) | tmux `--trust` `/usage` |
-| Antigravity CLI | `agy` | `agy -p "/usage" --output-format json` | tmux `/usage` |
+| Antigravity CLI | `agy` | `agy usage --json` | `agy -p "/usage" --output-format json`, then tmux `/usage` |
 | Grok Build | `grok` | tmux `/usage` (`/cost` retry) | 10m cache |
 
 See [docs/adapters.md](docs/adapters.md) for extraction flows, credential resolution, and cache behavior.

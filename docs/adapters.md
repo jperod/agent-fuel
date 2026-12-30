@@ -8,7 +8,7 @@ Where a CLI exposes structured JSON or RPC, the adapter uses it directly instead
 
 | Provider | Type | Primary Engine | Fallback Path | Cache Location & TTL |
 |---|---|---|---|---|
-| Antigravity (`agy`) | `agy` | `agy -p "/usage" --output-format json` | tmux `/usage` | `~/.config/agent-fuel/agy-quota-<hash>.json` (5m TTL, 30m stale) |
+| Antigravity (`agy`) | `agy` | `agy usage --json` | `agy -p "/usage" --output-format json`, then tmux `/usage` | `~/.config/agent-fuel/agy-quota-<hash>.json` (5m TTL, 30m stale) |
 | Claude Code | `claude` | `claude auth status` + tmux `/usage` | — | None |
 | Codex CLI | `codex` | `codex app-server` JSON-RPC | tmux `/status` -> 1h cache -> `ccusage` | `~/.config/agent-fuel/codex-quota-<hash>.json` (1h fallback only) |
 | Cursor Agent | `cursor` | `GetCurrentPeriodUsage` + `GetPlanInfo` | tmux `--trust` `/usage` | `~/.config/agent-fuel/cursor-quota-<hash>.json` (5m TTL) |
@@ -18,10 +18,10 @@ Where a CLI exposes structured JSON or RPC, the adapter uses it directly instead
 
 ## 1. Antigravity CLI (`src/adapters/agy.ts`)
 
-**Why this design:** AGY `1.1.11+` evaluates read-only slash commands in `-p` mode without starting a turn or spending tokens. In AGY `1.5.x`, Gemini 4 Argon shares the unified `Gemini Models` pool alongside Gemini 4 Neon, Carbon, Hydrogen, Orchestrator, and Gemini 3.8 Flash, so the adapter renders two default rows (`AGY ╭ Gemini` and `    ╰ Other` at a 5:1 weight ratio) and inserts extra tree rows only if AGY reports additional groups.
+**Why this design:** AGY `1.1.11+` evaluates read-only slash commands in `-p` mode without starting a turn or spending tokens. Some accounts report only a weekly Gemini limit. Requiring an Other pool would discard that quota, so the dashboard adds Other only when present. When both pools exist, their default weights are 5:1.
 
 - **Adapter -> Cache:** Returns cached buckets if `~/.config/agent-fuel/agy-quota-<hash>.json` (`0600`) is under 5 minutes old.
-- **Adapter -> AGY CLI:** Runs `<cmd> -p /usage --output-format json` (retrying via `$SHELL -i -c` on `ENOENT` for shell aliases). Reads `command.data.groups[].buckets[]`, converting `remaining_fraction` to percentages and `reset_time` (`1970-01-01T00:00:00Z` -> `Quota available`) to relative durations. `GEMINI_API_KEY` / `AI Studio` and auth errors map directly to `billing active` / `not logged in`.
+- **Adapter -> AGY CLI:** Tries `<cmd> usage --json` first, then `<cmd> -p /usage --output-format json` (retrying via `$SHELL -i -c` on `ENOENT` for shell aliases). Reads `command.data.groups[].buckets[]`, converting `remaining_fraction` to percentages and `reset_time` (`1970-01-01T00:00:00Z` -> `Quota available`) to relative durations. `GEMINI_API_KEY` / `AI Studio` and auth errors map directly to `billing active` / `not logged in`.
 - **Adapter -> tmux fallback:** On older AGY builds without JSON `-p /usage`, starts `<cmd>` in tmux, confirms trust prompts, opens `/usage`, and parses the `Models & Quota` panel.
 
 ## 2. Claude Code (`src/adapters/claude.ts`)
