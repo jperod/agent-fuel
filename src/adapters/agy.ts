@@ -163,14 +163,16 @@ export function parseAgyJsonOutput(rawStdout: string, nowMs = Date.now()): Model
         (bucket.window === 'weekly' ? 'Weekly Limit Remaining' :
          bucket.window === '5h' ? 'Five Hour Limit Remaining' : 'Limit Remaining');
 
-      const percent = bucket.disabled
-        ? 0
-        : typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)
-          ? Math.round(Math.max(0, Math.min(1, bucket.remaining_fraction)) * 100)
-          : 0;
+      // A missing window can be the tightest limit. Retry the whole response.
+      let percent = 0;
+      if (bucket.disabled !== true) {
+        const fraction = bucket.remaining_fraction;
+        if (typeof fraction !== 'number' || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) return [];
+        percent = Math.round(fraction * 100);
+      }
 
       const cleanDesc = bucket.description ? sanitizeTerminalText(bucket.description).trim() : '';
-      const refreshLine = bucket.disabled
+      const refreshLine = bucket.disabled === true
         ? (cleanDesc || 'Disabled')
         : formatAgyResetTime(bucket.reset_time, percent, nowMs);
 
@@ -218,34 +220,34 @@ async function fetchAgyUsageJson(cmd = 'agy', env?: Record<string, string>): Pro
     });
   };
 
-  async function query(args: string[]): Promise<ModelQuotaEntry[]> {
-    const result = await runDirect(args).catch(error => {
-      if (error.code === 'ENOENT') return runViaShell(args);
-      throw error;
-    });
-    return parseAgyJsonOutput(result.stdout);
+  // Older CLIs only expose quota through the print-mode slash command.
+  for (const args of [['usage', '--json'], ['-p', '/usage', '--output-format', 'json']]) {
+    try {
+      const { stdout, stderr } = await runDirect(args).catch(error => {
+        if (error.code === 'ENOENT') return runViaShell(args);
+        throw error;
+      });
+      const entries = parseAgyJsonOutput(stdout);
+      if (hasGeminiQuota(entries)) {
+        debug('agy:json', `parsed ${entries.length} quota buckets`);
+        return { kind: 'ok', entries };
+      }
+      const reason = accountError(`${stdout}\n${stderr}`);
+      if (reason) return { kind: 'no-quota', reason };
+    } catch (error) {
+      const failure = error as { stdout?: string; stderr?: string; message?: string };
+      const reason = accountError(`${failure.stdout ?? ''}\n${failure.stderr ?? ''}\n${failure.message ?? ''}`);
+      if (reason) return { kind: 'no-quota', reason };
+      debug('agy:json', `Failed to read quota with ${args.join(' ')}`);
+    }
   }
+  return { kind: 'unavailable', reason: 'No usable AGY quota response' };
+}
 
-  try {
-    // Older CLIs only expose quota through the print-mode slash command.
-    const usage = await query(['usage', '--json']).catch(() => []);
-    const entries = hasGeminiQuota(usage)
-      ? usage
-      : await query(['-p', '/usage', '--output-format', 'json']);
-    if (entries.length > 0) {
-      debug('agy:json', `parsed ${entries.length} quota buckets`);
-      return { kind: 'ok', entries };
-    }
-    return { kind: 'unavailable', reason: 'Empty quota groups in AGY JSON output' };
-  } catch (err) {
-    const errObj = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-    const combined = `${errObj.stdout ?? ''}\n${errObj.stderr ?? ''}\n${errObj.message ?? ''}`;
-    if (/GEMINI_API_KEY|AI Studio|no account quota|not logged in|authenticate|sign in/i.test(combined)) {
-      return { kind: 'no-quota', reason: /GEMINI_API_KEY|AI Studio|no account quota/i.test(combined) ? 'billing active' : 'not logged in' };
-    }
-    debug('agy:json', 'JSON CLI query failed, falling back to tmux TUI scrape', combined.trim().slice(0, 300));
-    return { kind: 'unavailable', reason: errObj.message || String(err) };
-  }
+function accountError(message: string): string | null {
+  if (/GEMINI_API_KEY|AI Studio|no account quota/i.test(message)) return 'billing active';
+  if (/not logged in|authenticate|authentication required|sign in/i.test(message)) return 'not logged in';
+  return null;
 }
 
 // ── TUI Scraping (fallback for older AGY versions) ─────────────────────────
@@ -593,7 +595,7 @@ export class AgyQuotaAdapter implements QuotaAdapter {
 
     // Primary engine: non-interactive structured JSON output (AGY 1.1.11+)
     const jsonResult = await fetchAgyUsageJson(cmd, env);
-    if (jsonResult.kind === 'ok' && hasGeminiQuota(jsonResult.entries)) {
+    if (jsonResult.kind === 'ok') {
       await writeCache(jsonResult.entries, this.account);
       return buildSnapshots(jsonResult.entries, false, this.account);
     }

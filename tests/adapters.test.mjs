@@ -60,15 +60,12 @@ GEMINI MODELS
   assert.deepEqual(rows[0].breakdown, { fiveHour: null, weekly: 28 });
 });
 
-test('AGY weekly-only JSON fills the dashboard and survives a cache read', t => {
+function agyDashboard(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fuel-agy-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const dir = path.join(home, '.config', 'agent-fuel');
   fs.mkdirSync(dir, { recursive: true });
   const command = path.join(home, 'agy');
-  const groups = [{ name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0.276 }] }];
-  const payload = JSON.stringify({ groups });
-  fs.writeFileSync(command, `#!/bin/sh\n[ "$*" = "usage --json" ] || exit 1\necho '${payload}'\n`, { mode: 0o700 });
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
     accounts: [{ id: 'agy', type: 'agy', displayName: 'AGY', command }], showTotal: true,
   }));
@@ -76,6 +73,14 @@ test('AGY weekly-only JSON fills the dashboard and survives a cache read', t => 
   const run = () => stripAnsi(execFileSync(process.execPath, ['dist/index.js'], {
     env: { HOME: home, PATH: home }, encoding: 'utf8', timeout: 5000,
   }));
+  return { dir, command, run };
+}
+
+test('AGY weekly-only JSON fills the dashboard and survives a cache read', t => {
+  const { dir, command, run } = agyDashboard(t);
+  const groups = [{ name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0.276 }] }];
+  const payload = JSON.stringify({ groups });
+  fs.writeFileSync(command, `#!/bin/sh\n[ "$*" = "usage --json" ] || exit 1\necho '${payload}'\n`, { mode: 0o700 });
   const output = run();
   assert.match(output, /AGY Gemini.*28% remaining.*wk: 28%/);
   assert.match(output, /Total.*28% remaining/);
@@ -92,8 +97,41 @@ test('AGY weekly-only JSON fills the dashboard and survives a cache read', t => 
   const both = run();
   assert.match(both, /Other.*100% remaining/);
   assert.match(both, /Total.*40% remaining/);
-
 });
+
+test('AGY retries malformed fractions without discarding real zeroes or disabled limits', t => {
+  const { command, run } = agyDashboard(t);
+  const response = bucket => JSON.stringify({ groups: [{ name: 'Gemini Models', buckets: [
+    { window: '5h', remaining_fraction: 1 }, { window: 'weekly', ...bucket },
+  ] }] });
+  for (const remaining_fraction of [undefined, null, '0', -1, 1.5]) {
+    assert.deepEqual(parseAgyJsonOutput(response({ remaining_fraction })), []);
+  }
+  assert.equal(parseAgyJsonOutput(response({ remaining_fraction: 0 }))[1].percent, 0);
+  assert.equal(parseAgyJsonOutput(response({ disabled: true }))[1].refreshLine, 'Disabled');
+  fs.writeFileSync(command, `#!/bin/sh
+if [ "$*" = "usage --json" ]; then
+  echo '${response({ remainingFraction: 0.276 })}'
+else
+  echo '${response({ remaining_fraction: 0.276 })}'
+fi
+`, { mode: 0o700 });
+  assert.match(run(), /Total.*28% remaining/);
+});
+
+for (const [message, expected] of [['not logged in', /not logged in/], ['GEMINI_API_KEY', /billing active/]]) {
+  test(`AGY stops after ${message} instead of retrying another command`, t => {
+    const { command, run, dir } = agyDashboard(t);
+    fs.writeFileSync(command, `#!/bin/sh
+echo "$*" >> "$HOME/calls"
+echo '${message}' >&2
+exit 1
+`, { mode: 0o700 });
+    assert.match(run(), expected);
+    assert.equal(fs.readFileSync(path.join(dir, '../../calls'), 'utf8'), 'usage --json\n');
+  });
+}
+
 
 test('AGY JSON parser handles 2-group layout with Argon merged into Gemini Models', () => {
   const now = Date.parse('2026-11-24T15:00:00Z');
